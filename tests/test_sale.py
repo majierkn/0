@@ -67,14 +67,16 @@ async def product():
 
 async def test_last():
     p = await product()
-    barrier = asyncio.Barrier(2)
+    barrier = asyncio.Barrier(50)
 
     async def buy(i):
         await barrier.wait()
         return await reserve(i, p, 1, 1990, None, uid())
 
-    results = await asyncio.gather(buy(8), buy(9), return_exceptions=True)
-    assert sum(isinstance(x, Conflict) for x in results) == 1
+    results = await asyncio.gather(
+        *(buy(i) for i in range(50, 100)), return_exceptions=True
+    )
+    assert sum(isinstance(x, Conflict) for x in results) == 49
     assert sum(hasattr(x, "buyer") for x in results) == 1
 
 

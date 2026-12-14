@@ -3,6 +3,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Config(BaseSettings):
+    stripe_webhook: str = ""
+    paypal_webhook: str = ""
+    allowed_roles: str = ""
+    files_enabled: bool = False
     stripe_key: str = ""
     stripe_account: str = ""
     paypal_id: str = ""

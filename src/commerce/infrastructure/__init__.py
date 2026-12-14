@@ -156,3 +156,21 @@ privacy = table(
     C("kind", T, nullable=False),
     C("status", T, nullable=False, server_default="open"),
 )
+
+products.append_column(C("kind", T, nullable=False, server_default="license"))
+products.append_column(C("role_id", s.BigInteger))
+products.append_column(C("days", Int, nullable=False, server_default="0"))
+products.append_column(C("asset", T))
+grants = table(
+    "grants",
+    C("purchase", U, nullable=False),
+    ref("purchase", "orders"),
+    C("product", U, nullable=False),
+    ref("product", "products"),
+    C("buyer", s.BigInteger, nullable=False),
+    C("role_id", s.BigInteger, nullable=False),
+    C("expires", D),
+    C("status", T, nullable=False),
+    C("owned", s.Boolean, nullable=False, server_default=s.false()),
+    s.UniqueConstraint("guild", "purchase", "product"),
+)

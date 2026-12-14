@@ -12,6 +12,7 @@ from commerce.infrastructure import (
     carts,
     categories,
     coupons,
+    grants,
     ledger,
     orders,
     partners,
@@ -61,7 +62,35 @@ async def category_create(actor, name):
         await db.execute(log(actor, "categoria", i))
 
 
-async def create(actor, name, price, category="Geral"):
+def allowed_role(role):
+    return (
+        str(role) in cfg.allowed_roles.split(",")
+        and role != cfg.guild
+        and int(role) > 0
+    )
+
+
+async def create(
+    actor,
+    name,
+    price,
+    category="Geral",
+    *,
+    kind="license",
+    asset=None,
+    role_id=None,
+    days=0,
+):
+    require(kind in ("license", "file", "role"))
+    if kind == "file":
+        require(
+            cfg.files_enabled
+            and asset
+            and 0 < len(asset.encode()) <= 64000
+            and all(c.isprintable() or c in "\n\r\t" for c in asset)
+        )
+    if kind == "role":
+        require(role_id and allowed_role(role_id) and days in (0, 7, 30, 90))
     require(
         actor == cfg.manager and 0 < len(name.strip()) <= 80 and len(category) <= 60
     )
@@ -69,9 +98,16 @@ async def create(actor, name, price, category="Geral"):
     async with session.begin() as db:
         await db.execute(put(categories, name=category).on_conflict_do_nothing())
         i = await db.scalar(
-            put(products, name=name, price=price, category=category).returning(
-                products.c.id
-            )
+            put(
+                products,
+                name=name,
+                price=price,
+                category=category,
+                kind=kind,
+                asset=encrypt(asset) if kind == "file" else None,
+                role_id=role_id if kind == "role" else None,
+                days=days if kind == "role" else 0,
+            ).returning(products.c.id)
         )
         await db.execute(log(actor, "cadastro", i))
         return i
@@ -80,7 +116,13 @@ async def create(actor, name, price, category="Geral"):
 async def load(actor, product, keys):
     require(actor == cfg.manager and 0 < len(keys) <= 500)
     async with session.begin() as db:
-        require(await db.scalar(select(products.c.id).where(row(products, product))))
+        require(
+            await db.scalar(
+                select(products.c.id).where(
+                    row(products, product), products.c.kind == "license"
+                )
+            )
+        )
         for k in keys:
             require(0 < len(k.strip()) <= 512)
             digest = hmac.digest(cfg.key.encode(), k.strip().encode(), "sha256").hex()
@@ -222,6 +264,15 @@ async def reserve(buyer, product, qty, price, code, key, *, credit=0, referral=N
             require(p and p.price == item["price"], "Revise os preços")
             item["name"] = p.name
             gross += quote(p.price, item["qty"])[0]
+            item["kind"] = p.kind
+            if p.kind != "license":
+                require(item["qty"] == 1)
+                if p.kind == "role":
+                    require(allowed_role(p.role_id))
+                    item.update(role=str(p.role_id), days=p.days)
+                else:
+                    require(cfg.files_enabled)
+                continue
             units = (
                 await db.scalars(
                     select(stock.c.id)
@@ -259,7 +310,7 @@ async def reserve(buyer, product, qty, price, code, key, *, credit=0, referral=N
                     buyer=buyer,
                     product=first,
                     price=items[first]["price"],
-                    qty=len(ids),
+                    qty=sum(x["qty"] for x in items.values()),
                     amount=amount,
                     coupon=code,
                     lines=items,
@@ -347,6 +398,23 @@ async def settle(db, o, remote):
         state = "available" if o.state == "pending" else "review"
     await db.execute(put(ledger, purchase=o.id, effect="payment", amount=o.amount))
     if state == "available":
+        for pid, item in (o.lines or {}).items():
+            if item.get("kind") == "role":
+                await db.execute(
+                    put(
+                        grants,
+                        purchase=o.id,
+                        product=pid,
+                        buyer=o.buyer,
+                        role_id=int(item["role"]),
+                        status="pending",
+                        expires=(
+                            now() + timedelta(days=item["days"])
+                            if item["days"]
+                            else None
+                        ),
+                    )
+                )
         for kind, percent in [
             ("cashback", cfg.cashback_percent),
             ("affiliate", cfg.affiliate_percent),
@@ -388,7 +456,16 @@ async def redeem(actor, key):
                 .order_by(stock.c.id)
             )
         ).all()
-        require(len(keys) == o.qty)
+        expected = (
+            sum(
+                x["qty"]
+                for x in o.lines.values()
+                if x.get("kind", "license") == "license"
+            )
+            if o.lines
+            else o.qty
+        )
+        require(keys and len(keys) == expected)
         result = [decrypt(k) for k in keys]
         await change(db, o, "delivered", actor)
         return result
@@ -491,3 +568,22 @@ async def confirm_refund(db, o, r, remote):
                 )
             )
     await change(db, o, "refunded" if total == o.amount else r.previous, attempts=0)
+
+
+async def download(actor, key, product):
+    require(cfg.files_enabled)
+    async with session.begin() as db:
+        o = await locked(db, key)
+        require(
+            o.buyer == actor
+            and o.state in ("available", "delivered")
+            and (o.lines or {}).get(product, {}).get("kind") == "file"
+        )
+        asset = await db.scalar(
+            select(products.c.asset).where(
+                row(products, product), products.c.kind == "file"
+            )
+        )
+        require(asset)
+        await db.execute(log(actor, "download", key))
+        return decrypt(asset)

@@ -19,6 +19,7 @@ from commerce.application import (
     change,
     create,
     decrypt,
+    download,
     edit_cart,
     encrypt,
     enroll,
@@ -103,7 +104,7 @@ async def health():
     async with session.begin() as db:
         if (
             await db.scalar(text("select version_num from alembic_version"))
-            != "020commerce"
+            != "021delivery"
         ):
             raise HTTPException(503)
     async with session.begin() as db:
@@ -266,6 +267,18 @@ async def home(req: Request, busca: str = ""):
                 .limit(100)
             )
         ).all()
+        privacy_requests = (
+            (
+                await db.execute(
+                    select(privacy)
+                    .where(scope(privacy), privacy.c.status == "open")
+                    .order_by(privacy.c.created)
+                    .limit(100)
+                )
+            ).all()
+            if admin
+            else []
+        )
         basket = await cart(db, actor)
         credit = await balance(db, actor)
         commission = await balance(db, actor, True)
@@ -299,7 +312,9 @@ async def home(req: Request, busca: str = ""):
         actor=actor,
         admin=admin,
         finance=finance,
+        files=cfg.files_enabled,
         catalog=catalog,
+        privacy_requests=privacy_requests,
         basket=basket,
         credit=credit,
         commission=commission,
@@ -330,6 +345,9 @@ async def action(
     code: str = Form(""),
     email: EmailStr | None = Form(None),
     body: str = Form(""),
+    kind: str = Form("license"),
+    asset: str = Form(""),
+    product: UUID | None = Form(None),
     accepted: bool = Form(False),
     credit: int = Form(0),
     referral: str = Form(""),
@@ -373,7 +391,13 @@ async def action(
     if op not in ("create", "coupon"):
         require(target)
     if op == "create":
-        await create(actor, name, price, body)
+        require(kind != "role")
+        await create(actor, name, price, body, kind=kind, asset=asset)
+    elif op == "download":
+        content = await download(actor, i, str(product))
+        return PlainTextResponse(
+            content, headers={"Content-Disposition": "attachment; filename=compra.txt"}
+        )
     elif op == "cart":
         await edit_cart(actor, i, qty, str(key) if key else None)
         return RedirectResponse("/#carrinho", 303)
@@ -552,3 +576,89 @@ async def personal(req: Request):
                 for t in cases
             ],
         }
+
+
+@app.post("/webhooks/{gateway}")
+async def hosted_hook(req: Request, gateway: str):
+    if gateway not in ("paypal", "stripe") or not alternative.enabled(gateway):
+        raise HTTPException(404)
+    try:
+        if gateway == "stripe" and not alternative.stripe_signed(
+            await req.body(), req.headers.get("stripe-signature", "")
+        ):
+            raise HTTPException(403)
+        event = await req.json()
+        if gateway == "paypal":
+            async with httpx.AsyncClient(timeout=6) as client:
+                if not await alternative.paypal_signed(client, req.headers, event):
+                    raise HTTPException(403)
+            resource = event["resource"]
+            topic = event["event_type"]
+            remote = (
+                resource.get("supplementary_data", {})
+                .get("related_ids", {})
+                .get("order_id")
+                or resource["id"]
+            )
+            payment = (
+                resource.get("supplementary_data", {})
+                .get("related_ids", {})
+                .get("capture_id")
+                or resource["id"]
+            )
+            adverse = topic in (
+                "PAYMENT.CAPTURE.REVERSED",
+                "PAYMENT.CAPTURE.REFUNDED",
+                "CUSTOMER.DISPUTE.CREATED",
+            )
+            if topic == "CUSTOMER.DISPUTE.CREATED":
+                payment = resource["disputed_transactions"][0]["seller_transaction_id"]
+        else:
+            require(event["livemode"] is False)
+            topic = event["type"]
+            resource = event["data"]["object"]
+            remote = resource["id"]
+            payment = resource.get("payment_intent") or remote
+            adverse = topic in (
+                "charge.refunded",
+                "charge.dispute.created",
+                "refund.created",
+            )
+        require(
+            all(
+                isinstance(x, str) and 0 < len(x) <= 200
+                for x in (remote, payment, event["id"], topic)
+            )
+        )
+    except (TypeError, ValueError, KeyError, IndexError):
+        raise HTTPException(400)
+    async with session.begin() as db:
+        added = await db.scalar(
+            put(inbox, remote=remote, request=gateway + ":" + event["id"])
+            .on_conflict_do_nothing()
+            .returning(inbox.c.id)
+        )
+        if added:
+            o = (
+                await db.execute(
+                    select(orders)
+                    .where(
+                        scope(orders),
+                        orders.c.gateway == gateway,
+                        (orders.c.remote == remote) | (orders.c.payment_id == payment),
+                    )
+                    .with_for_update()
+                )
+            ).first()
+            if o:
+                if adverse and o.state in ("available", "delivered", "requested"):
+                    await change(db, o, "review")
+                elif o.state in ("pending", "expired", "approved"):
+                    await db.execute(
+                        update(orders).where(row(orders, o.id)).values(next_run=now())
+                    )
+                await db.execute(log(None, gateway + ":" + topic, o.id))
+                await db.execute(
+                    update(inbox).where(row(inbox, added)).values(handled=True)
+                )
+    return {"ok": True}

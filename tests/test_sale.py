@@ -615,3 +615,122 @@ async def test_hosted(monkeypatch, gateway):
                     }
                 ),
             )
+
+
+async def paid_product(pid):
+    o = await reserve(8, pid, 1, 1990, None, uid())
+    async with session.begin() as db:
+        remote = uid()
+        await db.execute(
+            update(orders)
+            .where(row(orders, o.id))
+            .values(state="pending", remote=remote)
+        )
+        await settle(db, await locked(db, o.id), remote)
+    return o.id
+
+
+async def test_file(monkeypatch):
+    from commerce.application import download
+
+    with pytest.raises(Conflict):
+        await create(2, "TXT", 1990, kind="file", asset="dados")
+    monkeypatch.setattr(cfg, "files_enabled", True)
+    pid = await create(2, "TXT", 1990, kind="file", asset="dados")
+    key = await paid_product(pid)
+    with pytest.raises(Conflict):
+        await download(9, key, pid)
+    assert await download(8, key, pid) == "dados"
+    await refund(8, key, "teste")
+    with pytest.raises(Conflict):
+        await download(8, key, pid)
+
+
+@pytest.mark.parametrize("existing", [True, False])
+async def test_roles(monkeypatch, existing):
+    from commerce.discord_app.roles import consume
+    from commerce.infrastructure import grants
+
+    monkeypatch.setattr(cfg, "allowed_roles", "4321")
+
+    class Role:
+        id = 4321
+        managed = False
+        permissions = SimpleNamespace(value=0)
+
+        def is_default(self):
+            return False
+
+        def __lt__(self, other):
+            return True
+
+    role = Role()
+
+    class Member:
+        bot = False
+        top_role = 1
+        roles = [role] if existing else []
+
+        async def add_roles(self, r, **kw):
+            self.roles.append(r)
+
+        async def remove_roles(self, r, **kw):
+            self.roles.remove(r)
+
+    member = Member()
+
+    async def fetch(uid):
+        return member
+
+    guild = SimpleNamespace(
+        id=cfg.guild,
+        get_role=lambda i: role,
+        fetch_member=fetch,
+        channels=[],
+        me=SimpleNamespace(
+            guild_permissions=SimpleNamespace(manage_roles=True), top_role=10
+        ),
+    )
+    p = await create(2, "Plano", 1990, kind="role", role_id=4321, days=7)
+    a, b = await paid_product(p), await paid_product(p)
+    assert await consume(guild) and await consume(guild)
+    for key in [a, b]:
+        async with session.begin() as db:
+            await db.execute(
+                update(grants)
+                .where(scope(grants), grants.c.purchase == key)
+                .values(expires=now())
+            )
+        assert await consume(guild)
+        assert (role in member.roles) == (key == a or existing)
+
+
+async def test_signatures(monkeypatch):
+    from datetime import datetime, timezone
+
+    from commerce.providers.alternative import paypal_signed, stripe_signed
+
+    monkeypatch.setattr(cfg, "stripe_webhook", "test")
+    monkeypatch.setattr(cfg, "paypal_webhook", "WH-test")
+    ts = str(int(time.time()))
+    sig = hmac.digest(b"test", ts.encode() + b".{}", "sha256").hex()
+    head = f"t={ts},v1={sig}"
+    assert stripe_signed(b"{}", head) and not stripe_signed(b"{ }", head)
+    headers = {
+        "paypal-transmission-time": datetime.now(timezone.utc).isoformat(),
+        "paypal-cert-url": "https://api.sandbox.paypal.com/v1/notifications/certs/test",
+        "paypal-auth-algo": "SHA256withRSA",
+        "paypal-transmission-id": "id",
+        "paypal-transmission-sig": "sig",
+    }
+
+    def mock(req):
+        if req.url.path.endswith("token"):
+            return httpx.Response(200, json={"access_token": "fixture"})
+        assert req.url.path.endswith("verify-webhook-signature")
+        return httpx.Response(200, json={"verification_status": "SUCCESS"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock)) as client:
+        assert await paypal_signed(client, headers, {})
+        headers["paypal-cert-url"] = "https://example.org/"
+        assert not await paypal_signed(client, headers, {})

@@ -164,3 +164,66 @@ def result(o, data):
             None,
         )
     return False, safe_link(o.gateway, link) if link else None, None
+
+
+def stripe_signed(raw: bytes, header: str) -> bool:
+    import hashlib
+    import hmac
+    import time
+
+    fields = [x.strip().split("=", 1) for x in header.split(",")]
+    stamps = [x[1] for x in fields if len(x) == 2 and x[0] == "t"]
+    if (
+        not cfg.stripe_webhook
+        or len(stamps) != 1
+        or not re.fullmatch("[0-9]{10}", stamps[0])
+        or abs(time.time() - int(stamps[0])) > 300
+    ):
+        return False
+    expected = hmac.new(
+        cfg.stripe_webhook.encode(), stamps[0].encode() + b"." + raw, hashlib.sha256
+    ).hexdigest()
+    return any(
+        len(x) == 2
+        and x[0] == "v1"
+        and x[1].isascii()
+        and hmac.compare_digest(expected, x[1])
+        for x in fields
+    )
+
+
+async def paypal_signed(client, headers, event):
+    from datetime import datetime, timezone
+
+    if not cfg.paypal_webhook:
+        return False
+    data = {
+        key: headers.get("paypal-" + key.replace("_", "-"))
+        for key in (
+            "auth_algo",
+            "cert_url",
+            "transmission_id",
+            "transmission_sig",
+            "transmission_time",
+        )
+    }
+    if not all(data.values()):
+        return False
+    try:
+        stamp = datetime.fromisoformat(data["transmission_time"])
+        if abs((datetime.now(timezone.utc) - stamp).total_seconds()) > 300:
+            return False
+    except (ValueError, TypeError):
+        return False
+    if not re.fullmatch(
+        r"https://api(?:-m)?\.sandbox\.paypal\.com/v1/notifications/certs/[a-zA-Z0-9_-]+",
+        data["cert_url"],
+    ):
+        return False
+    res = await client.post(
+        "https://api-m.sandbox.paypal.com/v1/notifications/verify-webhook-signature",
+        headers=await pp_auth(client),
+        json={**data, "webhook_id": cfg.paypal_webhook, "webhook_event": event},
+    )
+    res.raise_for_status()
+    return res.json().get("verification_status") == "SUCCESS"

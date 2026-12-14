@@ -1,3 +1,4 @@
+import asyncio
 from decimal import Decimal
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -8,6 +9,7 @@ from sqlalchemy import select
 
 from commerce.application import category_create, create, refund, reserve, row, scope
 from commerce.core import cfg
+from commerce.discord_app import roles
 from commerce.domain import brl, require
 from commerce.infrastructure import orders, products, session
 
@@ -84,6 +86,29 @@ class Store(commands.Cog):
         require(value == int(value))
         key = await create(i.user.id, nome, int(value), categoria)
         await link(i, f"Produto {key} criado. Importe licenças no painel.")
+
+    @produto.command(name="plano")
+    async def plano(
+        self,
+        i: discord.Interaction,
+        nome: str,
+        centavos: int,
+        cargo: discord.Role,
+        dias: int,
+    ):
+        await check(i)
+        require(i.user.id == cfg.manager)
+        roles.safe_role(i.guild, cargo)
+        key = await create(
+            i.user.id,
+            nome,
+            centavos,
+            "Planos",
+            kind="role",
+            role_id=cargo.id,
+            days=dias,
+        )
+        await link(i, f"Plano {key} cadastrado")
 
     @loja.command()
     async def publicar(self, i: discord.Interaction):
@@ -199,4 +224,9 @@ async def run(sync=False):
         if sync:
             await bot.login(cfg.bot_token)
         else:
-            await bot.start(cfg.bot_token)
+            task = asyncio.create_task(roles.run(bot))
+            try:
+                await bot.start(cfg.bot_token)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)

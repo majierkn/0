@@ -317,6 +317,8 @@ async def action(
         res = RedirectResponse("/", 303)
         res.delete_cookie(cookie, secure=True)
         return res
+    if op not in ("create", "coupon"):
+        require(target)
     if op == "create":
         await create(actor, name, price, body)
     elif op == "stock":
@@ -337,7 +339,7 @@ async def action(
             actor == cfg.manager
             and 0 < len(code.strip()) <= 30
             and 0 < price < 100
-            and qty > 0
+            and 0 < qty <= 100000
         )
         async with session.begin() as db:
             cid = await db.scalar(
@@ -418,3 +420,29 @@ async def webhook(req: Request, account: str):
                 .values(next_run=now())
             )
     return {"ok": True}
+
+
+@app.get("/closing.csv")
+async def closing(req: Request):
+    from zoneinfo import ZoneInfo
+
+    actor = await identity(req)
+    require(actor in (cfg.manager, cfg.finance))
+    zone = ZoneInfo("America/Sao_Paulo")
+    async with session.begin() as db:
+        data = (
+            await db.execute(
+                select(ledger).where(scope(ledger)).order_by(ledger.c.created)
+            )
+        ).all()
+        await db.execute(log(actor, "exportação financeira", None))
+    rows = ["data_sp;pedido;moeda;centavos"]
+    for entry in data:
+        rows.append(
+            f"{entry.created.astimezone(zone).isoformat()};{entry.purchase};BRL;{entry.amount}"
+        )
+    return PlainTextResponse(
+        "\r\n".join(rows),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=fechamento.csv"},
+    )

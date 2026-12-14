@@ -78,7 +78,15 @@ async def test_last():
     assert sum(hasattr(x, "buyer") for x in results) == 1
 
 
-async def test_sale():
+async def test_sale(monkeypatch):
+    from datetime import timedelta
+
+    from commerce.infrastructure import inbox, sessions
+    from commerce.web import app, cookie, csrf
+
+    monkeypatch.setattr(cfg, "account", "fixture")
+    monkeypatch.setattr(cfg, "mp_secret", "secret")
+    sid = uid()
     p = await product()
     async with session.begin() as db:
         await db.execute(put(coupons, code="DEZ", percent=10, remaining=1))
@@ -94,10 +102,39 @@ async def test_sale():
     remote = "ORD" + uuid4().hex
     async with session.begin() as db:
         await db.execute(
-            update(orders)
-            .where(row(orders, key))
-            .values(state="creating", email=encrypt("test@example.org"))
+            put(sessions, id=sid, actor=8, expires=now() + timedelta(minutes=5))
         )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url=cfg.origin,
+        cookies={cookie: sid},
+        headers={"Origin": cfg.origin},
+    ) as api:
+        res = await api.post(
+            "/action",
+            data={
+                "op": "pix",
+                "target": key,
+                "accepted": "true",
+                "email": "test@example.org",
+                "csrf_token": csrf(sid),
+            },
+        )
+        assert res.status_code == 303
+        ts = int(time.time())
+        sig = hmac.digest(
+            b"secret", f"id:{remote.lower()};request-id:req;ts:{ts};".encode(), "sha256"
+        ).hex()
+
+        async def notify():
+            return await api.post(
+                "/webhooks/mercadopago/fixture?data.id=" + remote,
+                json={"type": "order", "data": {"id": remote}},
+                headers={"x-signature": f"ts={ts},v1={sig}", "x-request-id": "req"},
+            )
+
+        responses = await asyncio.gather(*(notify() for _ in range(100)))
+        assert all(r.status_code == 200 for r in responses)
     status = dict(status="processed", status_detail="accredited")
     data = dict(
         id=remote,
@@ -128,6 +165,10 @@ async def test_sale():
         assert await tick(client)
         await engine.dispose()
         assert any(await asyncio.gather(tick(client), tick(client)))
+    async with session.begin() as db:
+        assert (
+            await db.scalars(select(inbox.c.handled).where(scope(inbox)))
+        ).all() == [True]
     for field, value in [
         ("currency", "USD"),
         ("total_paid_amount", "0"),
@@ -198,6 +239,7 @@ async def test_web(monkeypatch):
         headers={"Origin": cfg.origin},
     ) as c:
         assert "Gerenciar" in (await c.get("/")).text
+        assert (await c.get("/closing.csv")).text.startswith("data_sp;pedido")
         data = dict(op="create", name="<script>", price=1990, csrf_token="x")
         assert (await c.post("/action", data=data)).status_code == 409
         data["csrf_token"] = csrf(sid)
@@ -291,3 +333,58 @@ async def test_browser(width):
         await page.get_by_role("button", name="Cancelar").click()
         await page.get_by_text("Cancelado", exact=False).first.wait_for()
         await browser.close()
+
+
+async def test_scope(monkeypatch):
+    p = await product()
+    with pytest.raises(Conflict):
+        await load(8, p, ["nova"])
+    with pytest.raises(Conflict):
+        await reserve(8, p, 1, 100, None, uid())
+    monkeypatch.setattr(cfg, "guild", cfg.guild + 1)
+    with pytest.raises(Conflict):
+        await reserve(8, p, 1, 1990, None, uid())
+    with pytest.raises(Conflict):
+        await load(2, p, ["nova"])
+
+
+async def test_cancel_coupon():
+    p = await product()
+    async with session.begin() as db:
+        await db.execute(put(coupons, code="OFF", percent=50, remaining=1))
+    o = await reserve(8, p, 1, 1990, "OFF", uid())
+    async with session.begin() as db:
+        await expire(db, await locked(db, o.id), 8)
+    with pytest.raises(Conflict):
+        async with session.begin() as db:
+            await expire(db, await locked(db, o.id), 8)
+    assert (await reserve(9, p, 1, 1990, "OFF", uid())).amount == 995
+
+
+async def test_timeout():
+    p = await product()
+    o = await reserve(8, p, 1, 1990, None, uid())
+    async with session.begin() as db:
+        await db.execute(
+            update(orders)
+            .where(row(orders, o.id))
+            .values(state="creating", email=encrypt("test@example.org"))
+        )
+    calls = []
+
+    def send(req):
+        calls.append(req.headers["X-Idempotency-Key"])
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("fixture")
+        return httpx.Response(
+            200, json=dict(id="ORD" + uuid4().hex, external_reference=o.id)
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(send)) as client:
+        assert await tick(client)
+        async with session.begin() as db:
+            await db.execute(
+                update(orders).where(row(orders, o.id)).values(next_run=now())
+            )
+        assert await tick(client)
+        assert calls == [o.id, o.id]

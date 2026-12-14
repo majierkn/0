@@ -100,6 +100,23 @@ async def reserve(buyer, product, qty, price, code, key):
                 == (buyer, product, qty, price, code)
             )
             return old
+        await db.execute(
+            select(
+                func.pg_advisory_xact_lock(
+                    func.hashtextextended(f"{cfg.guild}/{buyer}", 1)
+                )
+            )
+        )
+        pending = await db.scalar(
+            select(func.count())
+            .select_from(orders)
+            .where(
+                scope(orders),
+                orders.c.buyer == buyer,
+                orders.c.state.in_(["reserved", "creating", "pending"]),
+            )
+        )
+        require(pending < 3, "Conclua ou cancele suas reservas abertas")
         current = await db.scalar(
             select(products.c.price)
             .where(row(products, product), products.c.active)

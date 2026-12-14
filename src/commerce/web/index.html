@@ -5,7 +5,7 @@
 <main>{% if not actor %}<section><small>LOJA DIGITAL</small><h1>Suas licenças,<br>sempre à mão.</h1><p>Entre com a conta do servidor para consultar pedidos e recuperar suas compras.</p><a href="/login">Entrar com Discord →</a></section>
 {% else %}
 <nav><a href="#catalogo">Catálogo</a><a href="#compras">Minhas compras</a><a href="#ajuda">Atendimento</a></nav>
-{% if admin or finance %}<h2>Recebimentos brutos · {{brl(total)}}</h2>{% endif %}
+{% if admin or finance %}<h2>Recebimentos brutos · {{brl(total)}}</h2><a href="/closing.csv">Baixar lançamentos CSV</a>{% endif %}
 {% if admin %}<details><summary>Gerenciar catálogo</summary>
 {{form('create')}}<label>Produto<input name="name" required></label><label>Categoria<input name="body" required></label><label>Preço em centavos<input name="price" type="number" min="1" required></label><button>Cadastrar</button></form>
 {{form('coupon')}}<label>Cupom<input name="code" required></label><label>Desconto (%)<input type="number" name="price" min="1" max="99"></label><label>Usos<input name="qty" type="number" min="1"></label><button>Criar cupom</button></form></details>{% endif %}

@@ -390,3 +390,228 @@ async def test_timeout():
             )
         assert await tick(client)
         assert calls == [o.id, o.id]
+
+
+async def test_multicart(monkeypatch):
+    from datetime import timedelta
+
+    from commerce.application import balance, edit_cart, enroll
+    from commerce.infrastructure import rewards, stock
+
+    monkeypatch.setattr(cfg, "affiliate_percent", 10)
+    monkeypatch.setattr(cfg, "cashback_percent", 5)
+    partner = await enroll(9)
+    p = await product()
+    q = await create(2, "Extra", 1000)
+    v = await edit_cart(8, p, 1, None)
+    v2 = await edit_cart(8, q, 1, v)
+    with pytest.raises(Conflict):
+        await reserve(8, None, None, None, None, v)
+    with pytest.raises(Conflict):
+        await reserve(8, None, None, None, None, v2)
+    async with session.begin() as db:
+        assert not await db.scalar(select(stock.c.purchase).where(scope(stock)))
+    await load(2, q, ["extra"])
+    o = await reserve(8, None, None, None, None, v2, referral=partner)
+    assert o.amount == 2990 and len(o.lines) == 2
+    async with session.begin() as db:
+        remote = uid()
+        await db.execute(
+            update(orders)
+            .where(row(orders, o.id))
+            .values(state="pending", remote=remote)
+        )
+        await settle(db, await locked(db, o.id), remote)
+        assert await balance(db, 8) == 0
+        await db.execute(
+            update(rewards)
+            .where(scope(rewards))
+            .values(available=now() - timedelta(seconds=1))
+        )
+        assert await balance(db, 8) == 149 and await balance(db, 9, True) == 299
+    assert sorted(await redeem(8, o.id)) == ["SINTETICA", "extra"]
+    await load(2, q, ["1", "2"])
+
+    async def spend():
+        return await reserve(8, q, 1, 1000, None, uid(), credit=149)
+
+    results = await asyncio.gather(spend(), spend(), return_exceptions=True)
+    assert sum(isinstance(x, Conflict) for x in results) == 1
+    assert sum(getattr(x, "amount", 0) for x in results) == 851
+
+
+async def test_reconcile_refunds(monkeypatch):
+    import json
+
+    monkeypatch.setattr(cfg, "refund_enabled", True)
+    p = await product()
+    o = await reserve(8, p, 1, 1990, None, uid())
+    remote = "ORD" + uuid4().hex
+    async with session.begin() as db:
+        await db.execute(
+            update(orders)
+            .where(row(orders, o.id))
+            .values(remote=remote, state="pending", payment_id="PAY")
+        )
+        await settle(db, await locked(db, o.id), remote)
+    await refund(8, o.id, "teste")
+    await refund(3, o.id, reject=True)
+    assert await redeem(8, o.id) == ["SINTETICA"]
+    results = await asyncio.gather(
+        refund(8, o.id, "meia", 995),
+        refund(8, o.id, "meia", 995),
+        return_exceptions=True,
+    )
+    assert sum(isinstance(x, Conflict) for x in results) == 1
+    seen = set()
+
+    def mock(req):
+        if req.method == "POST":
+            assert req.url.path.endswith("/refund") and json.loads(req.content) == {
+                "transactions": [{"id": "PAY", "amount": "9.95"}]
+            }
+            seen.add(req.headers["X-Idempotency-Key"])
+            if len(seen) == 1:
+                raise httpx.ReadTimeout("resposta perdida")
+            return httpx.Response(201, json={})
+        n = len(seen)
+        payment = dict(
+            id="PAY",
+            amount="19.90",
+            payment_method=dict(id="pix", type="bank_transfer"),
+            refunded_amount=["0.00", "9.95", "19.90"][n],
+            status="processed",
+            status_detail="accredited",
+        )
+        return httpx.Response(
+            200,
+            json=dict(
+                id=remote,
+                user_id=123,
+                live_mode=False,
+                external_reference=o.id,
+                currency="BRL",
+                total_amount="19.90",
+                total_paid_amount="19.90",
+                status=["processed", "partially_refunded", "refunded"][n],
+                status_detail="accredited",
+                transactions=dict(
+                    payments=[payment],
+                    refunds=[
+                        dict(id=str(k), status="processed", amount="9.95")
+                        for k in range(n)
+                    ],
+                ),
+            ),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock)) as client:
+        for n in [1, 2]:
+            if n == 2:
+                with pytest.raises(Conflict):
+                    await refund(8, o.id, "excesso", 996)
+                await refund(8, o.id, "restante")
+            await refund(3, o.id)
+            assert await tick(client)
+            async with session.begin() as db:
+                assert (await locked(db, o.id)).state == "approved"
+                await db.execute(
+                    update(orders).where(row(orders, o.id)).values(next_run=now())
+                )
+            assert any(await asyncio.gather(tick(client), tick(client)))
+            async with session.begin() as db:
+                assert (
+                    await db.scalar(
+                        select(func.sum(ledger.c.amount)).where(scope(ledger))
+                    )
+                    == 1990 - n * 995
+                )
+    assert len(seen) == 2
+    with pytest.raises(Conflict):
+        await redeem(8, o.id)
+
+
+@pytest.mark.parametrize("gateway", ["stripe", "paypal"])
+async def test_hosted(monkeypatch, gateway):
+    from commerce.providers.alternative import result, safe_link
+
+    for k, v in dict(
+        stripe_key="sk_test_fake",
+        stripe_account="acct",
+        paypal_id="fixture",
+        paypal_secret="fixture",
+        paypal_merchant="seller",
+    ).items():
+        monkeypatch.setattr(cfg, k, v)
+    p = await product()
+    o = await reserve(8, p, 1, 1990, None, uid())
+    async with session.begin() as db:
+        await db.execute(
+            update(orders)
+            .where(row(orders, o.id))
+            .values(gateway=gateway, state="creating")
+        )
+    remote = uuid4().hex
+    value = dict(currency_code="BRL", value="19.90")
+    unit = dict(
+        reference_id=o.id,
+        payee=dict(merchant_id="seller"),
+        amount=value,
+        payments=dict(captures=[dict(id="cap", amount=value, status="COMPLETED")]),
+    )
+    stripe = dict(
+        id=remote,
+        mode="payment",
+        client_reference_id=o.id,
+        livemode=False,
+        status="complete",
+        payment_status="paid",
+        amount_total=1990,
+        currency="brl",
+        payment_intent=dict(
+            id="pi",
+            status="succeeded",
+            amount_received=1990,
+            currency="brl",
+            latest_charge=dict(paid=True, disputed=False, amount_refunded=0),
+        ),
+    )
+    paypal = dict(
+        id=remote, intent="CAPTURE", status="COMPLETED", purchase_units=[unit]
+    )
+    captured = False
+
+    def mock(req):
+        nonlocal captured
+        if req.url.path.endswith("token"):
+            return httpx.Response(200, json=dict(access_token="fixture"))
+        if req.url.path.endswith("account"):
+            return httpx.Response(200, json=dict(id="acct"))
+        if req.url.path.endswith("/capture"):
+            captured = True
+        if gateway == "paypal" and not captured:
+            return httpx.Response(200, json={**paypal, "status": "APPROVED"})
+        return httpx.Response(200, json=stripe if gateway == "stripe" else paypal)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock)) as client:
+        assert await tick(client)
+        assert await tick(client)
+    assert await redeem(8, o.id) == ["SINTETICA"]
+    with pytest.raises(Conflict):
+        safe_link(gateway, "https://example.org")
+    async with session.begin() as db:
+        order = await locked(db, o.id)
+        with pytest.raises(Conflict):
+            result(
+                order,
+                (
+                    {**stripe, "amount_total": 1}
+                    if gateway == "stripe"
+                    else {
+                        **paypal,
+                        "purchase_units": [
+                            {**unit, "payee": dict(merchant_id="other")}
+                        ],
+                    }
+                ),
+            )

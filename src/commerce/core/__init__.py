@@ -3,6 +3,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Config(BaseSettings):
+    stripe_key: str = ""
+    stripe_account: str = ""
+    paypal_id: str = ""
+    paypal_secret: str = ""
+    paypal_merchant: str = ""
+    cashback_percent: int = 0
+    affiliate_percent: int = 0
+    refund_enabled: bool = False
     postgres_password: str = ""
     model_config = SettingsConfigDict(env_file=".env", hide_input_in_errors=True)
     database_url: str

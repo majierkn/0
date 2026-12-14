@@ -1,19 +1,23 @@
 import hmac
 from datetime import datetime, timedelta, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from commerce.core import cfg, cipher
 from commerce.domain import quote, require
 from commerce.infrastructure import (
     audit,
+    carts,
     categories,
     coupons,
     ledger,
     orders,
+    partners,
     products,
+    refunds,
+    rewards,
     session,
     stock,
     tickets,
@@ -86,27 +90,104 @@ async def load(actor, product, keys):
         await db.execute(log(actor, "importação", product))
 
 
-async def reserve(buyer, product, qty, price, code, key):
-    key = str(UUID(key))
-    product = str(UUID(product))
+async def buyer_lock(db, buyer):
+    await db.execute(
+        select(
+            func.pg_advisory_xact_lock(func.hashtextextended(f"{cfg.guild}/{buyer}", 1))
+        )
+    )
+
+
+async def cart(db, buyer):
+    return (
+        await db.execute(
+            select(carts).where(
+                scope(carts), carts.c.buyer == buyer, carts.c.expires > now()
+            )
+        )
+    ).first()
+
+
+async def edit_cart(buyer, product, qty, version):
+    require(0 <= qty <= 50)
+    async with session.begin() as db:
+        await buyer_lock(db, buyer)
+        old = await cart(db, buyer)
+        require(
+            (old.version if old else None) == version,
+            "Carrinho alterado. Atualize a página.",
+        )
+        items = old.items if old else {}
+        if qty:
+            p = (
+                await db.execute(
+                    select(products).where(row(products, product), products.c.active)
+                )
+            ).first()
+            require(p)
+            items[p.id] = dict(name=p.name, price=p.price, qty=qty)
+        else:
+            require(product in items)
+            del items[product]
+        require(sum(x["qty"] for x in items.values()) <= 50)
+        v = str(uuid4())
+        values = dict(items=items, version=v, expires=now() + timedelta(minutes=30))
+        await db.execute(
+            put(carts, buyer=buyer, **values).on_conflict_do_update(
+                index_elements=["guild", "buyer"], set_=values
+            )
+        )
+        return v
+
+
+async def balance(db, buyer, affiliate=False):
+    category = rewards.c.kind.like("affiliate%")
+    return await db.scalar(
+        select(func.coalesce(func.sum(rewards.c.amount), 0)).where(
+            scope(rewards),
+            rewards.c.buyer == buyer,
+            rewards.c.available <= now(),
+            category if affiliate else ~category,
+        )
+    )
+
+
+async def enroll(buyer):
+    require(0 < cfg.affiliate_percent <= 100)
     async with session.begin() as db:
         await db.execute(
-            select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0)))
+            put(partners, buyer=buyer, code=uuid4().hex[:16]).on_conflict_do_nothing()
         )
+        return await db.scalar(
+            select(partners.c.code).where(scope(partners), partners.c.buyer == buyer)
+        )
+
+
+async def reserve(buyer, product, qty, price, code, key, *, credit=0, referral=None):
+    key = str(UUID(key))
+    async with session.begin() as db:
+        await buyer_lock(db, buyer)
         old = (await db.execute(select(orders).where(row(orders, key)))).first()
         if old:
             require(
-                (old.buyer, old.product, old.qty, old.price, old.coupon)
-                == (buyer, product, qty, price, code)
+                (old.buyer, old.coupon, old.credit, old.referral)
+                == (buyer, code, credit, referral)
             )
-            return old
-        await db.execute(
-            select(
-                func.pg_advisory_xact_lock(
-                    func.hashtextextended(f"{cfg.guild}/{buyer}", 1)
+            if product:
+                require(
+                    (old.product, old.qty, old.price) == (product, qty, price)
+                    and len(old.lines or {}) <= 1
                 )
+            return old
+        if product:
+            items = {str(UUID(product)): dict(price=price, qty=qty)}
+        else:
+            basket = await cart(db, buyer)
+            require(
+                basket and basket.version == key and basket.items,
+                "Carrinho desatualizado",
             )
-        )
+            items = basket.items
         pending = await db.scalar(
             select(func.count())
             .select_from(orders)
@@ -117,12 +198,43 @@ async def reserve(buyer, product, qty, price, code, key):
             )
         )
         require(pending < 3, "Conclua ou cancele suas reservas abertas")
-        current = await db.scalar(
-            select(products.c.price)
-            .where(row(products, product), products.c.active)
-            .with_for_update()
-        )
-        require(price == current, "Revise o preço")
+        if referral:
+            partner = await db.scalar(
+                select(partners.c.buyer).where(
+                    scope(partners), partners.c.code == referral
+                )
+            )
+            require(
+                0 < cfg.affiliate_percent <= 100 and partner and partner != buyer,
+                "Indicação inválida",
+            )
+        ids = []
+        gross = 0
+        for pid in sorted(items):
+            item = items[pid]
+            p = (
+                await db.execute(
+                    select(products)
+                    .where(row(products, pid), products.c.active)
+                    .with_for_update()
+                )
+            ).first()
+            require(p and p.price == item["price"], "Revise os preços")
+            item["name"] = p.name
+            gross += quote(p.price, item["qty"])[0]
+            units = (
+                await db.scalars(
+                    select(stock.c.id)
+                    .where(
+                        scope(stock), stock.c.product == pid, stock.c.purchase.is_(None)
+                    )
+                    .order_by(stock.c.id)
+                    .limit(item["qty"])
+                    .with_for_update()
+                )
+            ).all()
+            require(len(units) == item["qty"], "Estoque insuficiente")
+            ids.extend(units)
         percent = 0
         if code:
             percent = await db.scalar(
@@ -132,31 +244,27 @@ async def reserve(buyer, product, qty, price, code, key):
                 .returning(coupons.c.percent)
             )
             require(percent, "Cupom indisponível")
-        amount, _ = quote(price, qty, percent)
-        require(amount > 0)
-        ids = (
-            await db.scalars(
-                select(stock.c.id)
-                .where(
-                    scope(stock), stock.c.product == product, stock.c.purchase.is_(None)
-                )
-                .order_by(stock.c.id)
-                .limit(qty)
-                .with_for_update()
-            )
-        ).all()
-        require(len(ids) == qty, "Estoque insuficiente")
+        require(
+            credit >= 0 and (not credit or credit <= await balance(db, buyer)),
+            "Saldo insuficiente",
+        )
+        amount = gross - (gross * percent + 50) // 100 - credit
+        require(amount > 0, "Mantenha ao menos um centavo para o pagamento externo")
+        first = min(items)
         order = (
             await db.execute(
                 put(
                     orders,
                     id=key,
                     buyer=buyer,
-                    product=product,
-                    qty=qty,
-                    price=price,
+                    product=first,
+                    price=items[first]["price"],
+                    qty=len(ids),
                     amount=amount,
                     coupon=code,
+                    lines=items,
+                    credit=credit,
+                    referral=referral,
                     state="reserved",
                     expires=now() + timedelta(minutes=30),
                 ).returning(orders)
@@ -165,6 +273,19 @@ async def reserve(buyer, product, qty, price, code, key):
         await db.execute(
             update(stock).where(scope(stock), stock.c.id.in_(ids)).values(purchase=key)
         )
+        if credit:
+            await db.execute(
+                put(
+                    rewards,
+                    buyer=buyer,
+                    purchase=key,
+                    kind="use",
+                    amount=-credit,
+                    available=now(),
+                )
+            )
+        if not product:
+            await db.execute(delete(carts).where(scope(carts), carts.c.buyer == buyer))
         await db.execute(log(buyer, "reserva", key))
         return order
 
@@ -195,6 +316,17 @@ async def expire(db, o, actor=None):
         .where(scope(stock), stock.c.purchase == o.id)
         .values(purchase=None)
     )
+    if o.credit:
+        await db.execute(
+            put(
+                rewards,
+                buyer=o.buyer,
+                purchase=o.id,
+                kind="release",
+                amount=o.credit,
+                available=now(),
+            )
+        )
     if o.coupon:
         await db.execute(
             update(coupons)
@@ -214,6 +346,34 @@ async def settle(db, o, remote):
     else:
         state = "available" if o.state == "pending" else "review"
     await db.execute(put(ledger, purchase=o.id, effect="payment", amount=o.amount))
+    if state == "available":
+        for kind, percent in [
+            ("cashback", cfg.cashback_percent),
+            ("affiliate", cfg.affiliate_percent),
+        ]:
+            if not 0 < percent <= 100:
+                continue
+            beneficiary = (
+                o.buyer
+                if kind == "cashback"
+                else await db.scalar(
+                    select(partners.c.buyer).where(
+                        scope(partners), partners.c.code == o.referral
+                    )
+                )
+            )
+            value = o.amount * percent // 100
+            if beneficiary and value:
+                await db.execute(
+                    put(
+                        rewards,
+                        buyer=beneficiary,
+                        purchase=o.id,
+                        kind=kind,
+                        amount=value,
+                        available=now() + timedelta(days=7),
+                    )
+                )
     await change(db, o, state, email=None, qr=None)
 
 
@@ -234,21 +394,100 @@ async def redeem(actor, key):
         return result
 
 
-async def refund(actor, key, reason=None):
+async def refund(actor, key, reason=None, amount=None, reject=False):
     async with session.begin() as db:
         o = await locked(db, key)
         if reason:
             require(
                 actor == o.buyer
                 and o.state in ("available", "delivered")
+                and reason.strip()
                 and len(reason) <= 500
             )
+            done = await refunded(db, key)
+            value = o.amount - done if amount is None else amount
+            require(0 < value <= o.amount - done, "Valor excede o disponível")
             await db.execute(
-                put(tickets, buyer=actor, purchase=key, reason=encrypt(reason))
+                put(
+                    refunds,
+                    purchase=key,
+                    amount=value,
+                    status="requested",
+                    previous=o.state,
+                    reason=encrypt(reason),
+                )
             )
             await change(db, o, "requested", actor)
         else:
             require(
                 actor == cfg.finance and actor != o.buyer and o.state == "requested"
             )
-            await change(db, o, "approved", actor, next_run=now())
+            r = (
+                await db.execute(
+                    select(refunds).where(
+                        scope(refunds),
+                        refunds.c.purchase == key,
+                        refunds.c.status == "requested",
+                    )
+                )
+            ).one()
+            await db.execute(
+                update(refunds)
+                .where(row(refunds, r.id))
+                .values(status="rejected" if reject else "approved")
+            )
+            await change(
+                db,
+                o,
+                r.previous if reject else "approved",
+                actor,
+                next_run=now(),
+                attempts=0,
+            )
+
+
+async def refunded(db, key):
+    return await db.scalar(
+        select(func.coalesce(func.sum(refunds.c.amount), 0)).where(
+            scope(refunds), refunds.c.purchase == key, refunds.c.status == "confirmed"
+        )
+    )
+
+
+async def confirm_refund(db, o, r, remote):
+    require(o.state == "approved" and r.purchase == o.id and remote)
+    before = await refunded(db, o.id)
+    total = before + r.amount
+    require(total <= o.amount)
+    await db.execute(
+        update(refunds)
+        .where(row(refunds, r.id))
+        .values(status="confirmed", remote=remote)
+    )
+    await db.execute(
+        put(ledger, purchase=o.id, effect="refund:" + r.id, amount=-r.amount)
+    )
+    for entry in (
+        await db.execute(
+            select(rewards).where(
+                scope(rewards),
+                rewards.c.purchase == o.id,
+                rewards.c.kind.in_(["cashback", "affiliate", "use"]),
+            )
+        )
+    ).all():
+        delta = (abs(entry.amount) * total // o.amount) - (
+            abs(entry.amount) * before // o.amount
+        )
+        if delta:
+            await db.execute(
+                put(
+                    rewards,
+                    buyer=entry.buyer,
+                    purchase=o.id,
+                    kind=entry.kind + ":reverse:" + r.id,
+                    amount=delta if entry.amount < 0 else -delta,
+                    available=entry.available,
+                )
+            )
+    await change(db, o, "refunded" if total == o.amount else r.previous, attempts=0)

@@ -1,4 +1,5 @@
 import sqlalchemy as s
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from commerce.core import cfg
@@ -104,4 +105,54 @@ tickets = table(
 
 categories = table(
     "categories", C("name", T, nullable=False), s.UniqueConstraint("guild", "name")
+)
+
+
+orders.append_column(C("lines", JSONB))
+orders.append_column(C("credit", Int, nullable=False, server_default="0"))
+orders.append_column(C("referral", T))
+orders.append_column(C("gateway", T, nullable=False, server_default="pix"))
+orders.append_column(C("payment_id", T))
+carts = table(
+    "carts",
+    C("buyer", s.BigInteger, nullable=False),
+    C("items", JSONB, nullable=False),
+    C("version", U, nullable=False),
+    C("expires", D, nullable=False),
+    s.UniqueConstraint("guild", "buyer"),
+)
+refunds = table(
+    "refunds",
+    C("purchase", U, nullable=False),
+    ref("purchase", "orders"),
+    C("amount", Int, nullable=False),
+    C("status", T, nullable=False),
+    C("previous", T, nullable=False),
+    C("reason", T, nullable=False),
+    C("remote", T),
+    s.CheckConstraint("amount>0"),
+    s.UniqueConstraint("guild", "remote"),
+)
+rewards = table(
+    "rewards",
+    C("buyer", s.BigInteger, nullable=False),
+    C("purchase", U, nullable=False),
+    ref("purchase", "orders"),
+    C("kind", T, nullable=False),
+    C("amount", Int, nullable=False),
+    C("available", D, nullable=False),
+    s.UniqueConstraint("guild", "purchase", "kind"),
+)
+partners = table(
+    "partners",
+    C("buyer", s.BigInteger, nullable=False),
+    C("code", T, nullable=False),
+    s.UniqueConstraint("guild", "code"),
+    s.UniqueConstraint("guild", "buyer"),
+)
+privacy = table(
+    "privacy",
+    C("buyer", s.BigInteger, nullable=False),
+    C("kind", T, nullable=False),
+    C("status", T, nullable=False, server_default="open"),
 )

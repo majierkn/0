@@ -14,10 +14,14 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from commerce.application import (
+    balance,
+    cart,
     change,
     create,
     decrypt,
+    edit_cart,
     encrypt,
+    enroll,
     expire,
     load,
     locked,
@@ -33,17 +37,21 @@ from commerce.application import (
 from commerce.core import cfg
 from commerce.domain import Conflict, brl, require
 from commerce.infrastructure import (
+    carts,
     coupons,
     inbox,
     ledger,
     orders,
+    partners,
+    privacy,
     products,
+    refunds,
     session,
     sessions,
     stock,
     tickets,
 )
-from commerce.providers import signed
+from commerce.providers import alternative, signed
 
 app = FastAPI(openapi_url=None)
 templates = Environment(loader=FileSystemLoader(Path(__file__).parent), autoescape=True)
@@ -95,7 +103,7 @@ async def health():
     async with session.begin() as db:
         if (
             await db.scalar(text("select version_num from alembic_version"))
-            != "310c75330605"
+            != "020commerce"
         ):
             raise HTTPException(503)
     async with session.begin() as db:
@@ -258,10 +266,18 @@ async def home(req: Request, busca: str = ""):
                 .limit(100)
             )
         ).all()
+        basket = await cart(db, actor)
+        credit = await balance(db, actor)
+        commission = await balance(db, actor, True)
+        partner = await db.scalar(
+            select(partners.c.code).where(scope(partners), partners.c.buyer == actor)
+        )
         requests = (
             (
                 await db.execute(
-                    select(orders).where(scope(orders), orders.c.state == "requested")
+                    select(refunds).where(
+                        scope(refunds), refunds.c.status == "requested"
+                    )
                 )
             ).all()
             if finance
@@ -284,6 +300,13 @@ async def home(req: Request, busca: str = ""):
         admin=admin,
         finance=finance,
         catalog=catalog,
+        basket=basket,
+        credit=credit,
+        commission=commission,
+        partner=partner,
+        affiliate=cfg.affiliate_percent,
+        automatic=cfg.refund_enabled,
+        enabled=alternative.enabled,
         history=history,
         requests=requests,
         total=total or 0,
@@ -308,6 +331,9 @@ async def action(
     email: EmailStr | None = Form(None),
     body: str = Form(""),
     accepted: bool = Form(False),
+    credit: int = Form(0),
+    referral: str = Form(""),
+    value: int | None = Form(None),
 ):
     actor = await identity(req, csrf_token)
     i = str(target)
@@ -317,10 +343,40 @@ async def action(
         res = RedirectResponse("/", 303)
         res.delete_cookie(cookie, secure=True)
         return res
+    if op == "enroll":
+        await enroll(actor)
+        return RedirectResponse("/#perfil", 303)
+    if op == "privacy":
+        require(body in ("exclusão", "correção", "desvinculação"))
+        async with session.begin() as db:
+            await db.execute(put(privacy, buyer=actor, kind=body))
+            await db.execute(delete(carts).where(scope(carts), carts.c.buyer == actor))
+            await db.execute(
+                delete(sessions).where(scope(sessions), sessions.c.actor == actor)
+            )
+        return PlainTextResponse(
+            "Solicitação registrada para análise. Carrinho removido e sessões revogadas."
+        )
+    if op == "basket":
+        require(key and accepted)
+        await reserve(
+            actor,
+            None,
+            None,
+            None,
+            code.strip() or None,
+            str(key),
+            credit=credit,
+            referral=referral.strip() or None,
+        )
+        return RedirectResponse("/#compras", 303)
     if op not in ("create", "coupon"):
         require(target)
     if op == "create":
         await create(actor, name, price, body)
+    elif op == "cart":
+        await edit_cart(actor, i, qty, str(key) if key else None)
+        return RedirectResponse("/#carrinho", 303)
     elif op == "stock":
         await load(actor, i, body.splitlines())
     elif op == "reserve":
@@ -330,10 +386,10 @@ async def action(
         return PlainTextResponse("\n".join(await redeem(actor, i)))
     elif op == "refund":
         require(body.strip())
-        await refund(actor, i, body)
-    elif op == "approve":
+        await refund(actor, i, body, value)
+    elif op in ("approve", "reject"):
         require(accepted)
-        await refund(actor, i)
+        await refund(actor, i, reject=op == "reject")
     elif op == "coupon":
         require(
             actor == cfg.manager
@@ -371,6 +427,14 @@ async def action(
                 await db.execute(
                     put(tickets, buyer=actor, purchase=i, reason=encrypt(body))
                 )
+            elif op in ("stripe", "paypal"):
+                require(
+                    accepted
+                    and o.state == "reserved"
+                    and o.expires > now()
+                    and alternative.enabled(op)
+                )
+                await change(db, o, "creating", actor, gateway=op, next_run=now())
             elif op == "pix":
                 require(
                     email
@@ -446,3 +510,45 @@ async def closing(req: Request):
         media_type="text/csv",
         headers={"Content-Disposition": "attachment; filename=fechamento.csv"},
     )
+
+
+@app.get("/me.json")
+async def personal(req: Request):
+    actor = await identity(req)
+    async with session.begin() as db:
+        history = (
+            (
+                await db.execute(
+                    select(
+                        orders.c.id,
+                        orders.c.created,
+                        orders.c.amount,
+                        orders.c.credit,
+                        orders.c.lines,
+                        orders.c.state,
+                    ).where(scope(orders), orders.c.buyer == actor)
+                )
+            )
+            .mappings()
+            .all()
+        )
+        cases = (
+            await db.execute(
+                select(tickets).where(scope(tickets), tickets.c.buyer == actor)
+            )
+        ).all()
+        await db.execute(log(actor, "exportação pessoal", None))
+        return {
+            "discord": str(actor),
+            "servidor": str(cfg.guild),
+            "pedidos": [dict(x) for x in history],
+            "credito": await balance(db, actor),
+            "chamados": [
+                {
+                    "id": t.id,
+                    "motivo": decrypt(t.reason),
+                    "resposta": decrypt(t.answer) if t.answer else None,
+                }
+                for t in cases
+            ],
+        }

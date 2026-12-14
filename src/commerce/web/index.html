@@ -1,0 +1,23 @@
+<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Orla · Loja digital</title><link rel="stylesheet" href="/style.css">
+{% macro form(op,id='') %}<form action="/action" method="post"><input type="hidden" name="csrf_token" value="{{csrf}}"><input type="hidden" name="op" value="{{op}}">{% if id %}<input type="hidden" name="target" value="{{id}}">{% endif %}{% endmacro %}
+<header><strong>◒ Orla</strong> <small>AMBIENTE DE TESTE</small>{% if actor %}{{form('logout')}}<button>Sair</button></form>{% endif %}</header>
+<main>{% if not actor %}<section><small>LOJA DIGITAL</small><h1>Suas licenças,<br>sempre à mão.</h1><p>Entre com a conta do servidor para consultar pedidos e recuperar suas compras.</p><a href="/login">Entrar com Discord →</a></section>
+{% else %}
+<nav><a href="#catalogo">Catálogo</a><a href="#compras">Minhas compras</a><a href="#ajuda">Atendimento</a></nav>
+{% if admin or finance %}<h2>Recebimentos brutos · {{brl(total)}}</h2>{% endif %}
+{% if admin %}<details><summary>Gerenciar catálogo</summary>
+{{form('create')}}<label>Produto<input name="name" required></label><label>Categoria<input name="body" required></label><label>Preço em centavos<input name="price" type="number" min="1" required></label><button>Cadastrar</button></form>
+{{form('coupon')}}<label>Cupom<input name="code" required></label><label>Desconto (%)<input type="number" name="price" min="1" max="99"></label><label>Usos<input name="qty" type="number" min="1"></label><button>Criar cupom</button></form></details>{% endif %}
+{% for o in requests %}{{form('approve',o.id)}}<label><input type="checkbox" name="accepted" required> Aprovar revisão de {{brl(o.amount)}} · {{o.id}} (sem estorno automático)</label><button>Aprovar</button></form>{% endfor %}
+<h1 id="catalogo">Catálogo</h1><form method="get"><input name="busca" aria-label="Nome do produto" placeholder="Nome do produto"><button>Buscar</button></form><div class="grid">{% for p in catalog %}<article><small>{{p.category}} · {{p.remaining}} disponíveis</small><h2>{{p.name}}</h2><b>{{brl(p.price)}}</b>
+{% if p.remaining %}{{form('reserve',p.id)}}<input type="hidden" name="key" value="{{uid()}}"><input type="hidden" name="price" value="{{p.price}}"><label>Quantidade<input type="number" name="qty" value="1" min="1" max="{{p.remaining}}"></label><label>Cupom opcional<input name="code"></label><label><input type="checkbox" name="accepted" required> Aceito reservar por 30 minutos para revisar o total.</label><button>Reservar</button></form>{% endif %}
+{% if admin %}<details><summary>Importar licenças</summary>{{form('stock',p.id)}}<textarea name="body" aria-label="Uma chave por linha" required autocomplete="off"></textarea><button>Adicionar ao estoque</button></form></details>{% endif %}</article>{% else %}<p>Nenhum produto ativo.</p>{% endfor %}</div>
+<h1 id="compras">Minhas compras</h1><a href="/?refresh={{uid()}}#compras">Atualizar pedidos</a>
+{% for o in history %}<article><small>{{o.id}}</small><h2>{{o.qty}} un. · {{brl(o.amount)}}</h2>{{ {'reserved':'Reservado','creating':'Preparando Pix','pending':'Aguardando pagamento','available':'Disponível','delivered':'Resgatado','review':'Em revisão','requested':'Reembolso solicitado','approved':'Aprovado internamente','cancelled':'Cancelado','expired':'Expirado'}.get(o.state,o.state) }}
+{% if o.state=='reserved' %}{{form('pix',o.id)}}<label>E-mail do pagador<input name="email" type="email" required></label><label><input type="checkbox" name="accepted" required> Confirmo o total de teste</label><button>Preparar Pix</button></form>{{form('cancel',o.id)}}<button>Cancelar</button></form>
+{% elif o.state=='pending' and o.qr %}<label>Pix Copia e Cola<textarea readonly>{{decrypt(o.qr)}}</textarea></label>
+{% elif o.state in ['delivered','available'] %}{{form('redeem',o.id)}}<button>Resgatar em privado</button></form>{{form('refund',o.id)}}<input name="body" placeholder="Motivo" required><button>Solicitar reembolso</button></form>{% endif %}
+<details><summary>Pedir ajuda</summary>{{form('support',o.id)}}<textarea name="body" required placeholder="Não envie chaves"></textarea><button>Abrir chamado</button></form></details></article>{% else %}<p>Você ainda não fez pedidos.</p>{% endfor %}
+<h2 id="ajuda">Atendimento</h2>{% for t in cases %}<article>{{t.purchase}}<p>{{decrypt(t.reason)}}</p>{% if t.answer %}{{decrypt(t.answer)}}{% elif admin %}{{form('answer',t.id)}}<textarea name="body" required></textarea><button>Responder</button></form>{% else %}Aguardando resposta{% endif %}</article>{% endfor %}
+{% endif %}</main></html>

@@ -4,11 +4,20 @@ version="0.1.0"
 requires-python=">=3.12,<3.15"
 dependencies=["discord.py>=2.6,<3","sqlalchemy[asyncio]>=2,<3","asyncpg","alembic","fastapi","httpx","uvicorn","pydantic-settings","cryptography","jinja2","python-multipart","email-validator","itsdangerous"]
 [dependency-groups]
-dev=["pytest","pytest-asyncio","black","ruff","mypy","pip"]
+dev=[
+    "pytest",
+    "pytest-asyncio",
+    "black",
+    "ruff",
+    "mypy",
+    "pip",
+    "playwright>=1.66.0",
+]
 [tool.pytest.ini_options]
 pythonpath=["src"]
 asyncio_mode="auto"
 asyncio_default_test_loop_scope="session"
+asyncio_default_fixture_loop_scope="session"
 [tool.ruff.lint]
 select=["E4","E7","E9","F","I"]
 [build-system]

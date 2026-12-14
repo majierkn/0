@@ -1,0 +1,40 @@
+x-service: &service
+  build: .
+  image: orla:local
+  env_file: .env
+  environment:
+    DATABASE_URL: postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:?configure POSTGRES_PASSWORD}@db/postgres
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes: [database:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U postgres"]
+      interval: 3s
+      retries: 20
+  migrate:
+    <<: *service
+    command: alembic upgrade head
+    depends_on:
+      db:
+        condition: service_healthy
+  api:
+    <<: *service
+    ports: ["127.0.0.1:8000:8000"]
+  bot:
+    <<: *service
+    command: python -m commerce bot
+    profiles: [discord]
+  worker:
+    <<: *service
+    command: python -m commerce worker
+  redis:
+    image: redis:7-alpine
+    profiles: [cache]
+volumes:
+  database:

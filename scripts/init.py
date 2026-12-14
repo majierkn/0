@@ -9,7 +9,7 @@ from cryptography.fernet import Fernet
 settings = (
     Path(".env.example")
     .read_text()
-    .replace("KEY=\n", "KEY=" + Fernet.generate_key().decode() + "\n")
+    .replace("\nKEY=\n", "\nKEY=" + Fernet.generate_key().decode() + "\n")
     .replace(
         "POSTGRES_PASSWORD=\n", "POSTGRES_PASSWORD=" + secrets.token_hex(24) + "\n"
     )

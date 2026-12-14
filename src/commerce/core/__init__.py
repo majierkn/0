@@ -1,4 +1,5 @@
 from cryptography.fernet import Fernet
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -12,8 +13,8 @@ class Config(BaseSettings):
     paypal_id: str = ""
     paypal_secret: str = ""
     paypal_merchant: str = ""
-    cashback_percent: int = 0
-    affiliate_percent: int = 0
+    cashback_percent: int = Field(0, ge=0, le=100)
+    affiliate_percent: int = Field(0, ge=0, le=100)
     refund_enabled: bool = False
     postgres_password: str = ""
     model_config = SettingsConfigDict(env_file=".env", hide_input_in_errors=True)

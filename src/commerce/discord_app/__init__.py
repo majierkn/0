@@ -7,11 +7,22 @@ from discord import app_commands as ac
 from discord.ext import commands
 from sqlalchemy import select
 
-from commerce.application import category_create, create, refund, reserve, row, scope
+from commerce.application import (
+    balance,
+    cart,
+    category_create,
+    create,
+    edit_cart,
+    enroll,
+    refund,
+    reserve,
+    row,
+    scope,
+)
 from commerce.core import cfg
 from commerce.discord_app import roles
 from commerce.domain import brl, require
-from commerce.infrastructure import orders, products, session
+from commerce.infrastructure import orders, products, refunds, session
 
 guild = discord.Object(id=cfg.guild)
 
@@ -70,6 +81,65 @@ class Store(commands.Cog):
         await check(i)
         await category_create(i.user.id, nome)
         await i.followup.send("Categoria criada", ephemeral=True)
+
+    carrinho = ac.Group(name="carrinho", description="Revisar produtos")
+    afiliado = ac.Group(name="afiliado", description="Indicações")
+    cashback = ac.Group(name="cashback", description="Créditos disponíveis")
+    privacidade = ac.Group(name="privacidade", description="Dados pessoais")
+    assinatura = ac.Group(name="assinatura", description="Planos de cargo")
+
+    @carrinho.command(name="ver")
+    async def basket(self, i: discord.Interaction):
+        await check(i)
+        async with session.begin() as db:
+            basket = await cart(db, i.user.id)
+        await link(
+            i,
+            (
+                "\n".join(
+                    f"{item['qty']} × {discord.utils.escape_markdown(item['name'])}"
+                    for item in basket.items.values()
+                )[:1750]
+                if basket and basket.items
+                else "Carrinho vazio"
+            ),
+            "#carrinho",
+        )
+
+    @carrinho.command(name="alterar")
+    async def adjust(self, i: discord.Interaction, produto: str, quantidade: int):
+        await check(i)
+        async with session.begin() as db:
+            basket = await cart(db, i.user.id)
+        await edit_cart(
+            i.user.id,
+            str(UUID(produto)),
+            quantidade,
+            basket.version if basket else None,
+        )
+        await link(i, "Carrinho atualizado", "#carrinho")
+
+    @afiliado.command(name="codigo")
+    async def code(self, i: discord.Interaction):
+        await check(i)
+        await link(i, "Seu código · " + await enroll(i.user.id), "#perfil")
+
+    @cashback.command(name="saldo")
+    async def credit(self, i: discord.Interaction):
+        await check(i)
+        async with session.begin() as db:
+            total = await balance(db, i.user.id)
+        await link(i, "Saldo · " + brl(total), "#perfil")
+
+    @privacidade.command(name="consultar")
+    async def profile(self, i: discord.Interaction):
+        await check(i)
+        await link(i, "Exportação e solicitações de privacidade", "#perfil")
+
+    @assinatura.command(name="planos")
+    async def plans(self, i: discord.Interaction):
+        await check(i)
+        await link(i, "Consulte seus períodos de acesso", "#perfil")
 
     @config.command()
     async def iniciar(self, i: discord.Interaction):
@@ -184,11 +254,34 @@ class Store(commands.Cog):
         await refund(i.user.id, str(UUID(pedido)), motivo)
         await link(i, "Solicitação registrada")
 
+    @reembolso.command(name="listar")
+    async def listar_reembolsos(self, i: discord.Interaction):
+        await check(i)
+        require(i.user.id == cfg.finance)
+        async with session.begin() as db:
+            items = (
+                await db.execute(
+                    select(refunds)
+                    .where(scope(refunds), refunds.c.status == "requested")
+                    .limit(10)
+                )
+            ).all()
+        await link(
+            i,
+            "\n".join(
+                f"Pedido {r.purchase} · solicitação {r.id} · {brl(r.amount)}"
+                for r in items
+            )
+            or "Sem solicitações",
+        )
+
     @reembolso.command()
-    async def aprovar(self, i: discord.Interaction, pedido: str, confirmar: bool):
+    async def aprovar(
+        self, i: discord.Interaction, pedido: str, solicitacao: str, confirmar: bool
+    ):
         await check(i)
         require(confirmar)
-        await refund(i.user.id, str(UUID(pedido)))
+        await refund(i.user.id, str(UUID(pedido)), request_id=str(UUID(solicitacao)))
         await link(i, "Aprovado internamente. Estorno externo pendente.")
 
 

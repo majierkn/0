@@ -174,3 +174,12 @@ grants = table(
     C("owned", s.Boolean, nullable=False, server_default=s.false()),
     s.UniqueConstraint("guild", "purchase", "product"),
 )
+
+payouts = table(
+    "payouts",
+    C("buyer", s.BigInteger, nullable=False),
+    C("amount", Int, nullable=False),
+    C("status", T, nullable=False),
+    C("proof", T),
+    s.CheckConstraint("amount>0"),
+)

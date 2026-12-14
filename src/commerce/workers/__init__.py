@@ -5,7 +5,7 @@ import re
 from datetime import timedelta
 
 import httpx
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, delete, or_, select, update
 
 from commerce.application import (
     change,
@@ -21,7 +21,7 @@ from commerce.application import (
 )
 from commerce.core import cfg
 from commerce.domain import require
-from commerce.infrastructure import inbox, orders, refunds, session
+from commerce.infrastructure import carts, inbox, orders, refunds, session, sessions
 from commerce.providers import alternative, request, returns, validate
 
 
@@ -180,10 +180,26 @@ async def tick(client):
     return True
 
 
+async def purge():
+    async with session.begin() as db:
+        for table in (carts, sessions):
+            ids = (
+                select(table.c.id)
+                .where(scope(table), table.c.expires <= now())
+                .limit(500)
+                .with_for_update(skip_locked=True)
+            )
+            await db.execute(delete(table).where(scope(table), table.c.id.in_(ids)))
+
+
 async def run():
+    cleanup = now()
     async with httpx.AsyncClient(timeout=10) as client:
         while True:
             try:
+                if cleanup <= now():
+                    await purge()
+                    cleanup = now() + timedelta(minutes=5)
                 if not await tick(client):
                     await asyncio.sleep(2)
             except Exception as exc:

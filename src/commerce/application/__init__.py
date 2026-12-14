@@ -16,12 +16,12 @@ from commerce.infrastructure import (
     ledger,
     orders,
     partners,
+    payouts,
     products,
     refunds,
     rewards,
     session,
     stock,
-    tickets,
 )
 
 
@@ -184,7 +184,7 @@ async def edit_cart(buyer, product, qty, version):
 
 async def balance(db, buyer, affiliate=False):
     category = rewards.c.kind.like("affiliate%")
-    return await db.scalar(
+    total = await db.scalar(
         select(func.coalesce(func.sum(rewards.c.amount), 0)).where(
             scope(rewards),
             rewards.c.buyer == buyer,
@@ -192,6 +192,51 @@ async def balance(db, buyer, affiliate=False):
             category if affiliate else ~category,
         )
     )
+
+    if affiliate:
+        total -= await db.scalar(
+            select(func.coalesce(func.sum(payouts.c.amount), 0)).where(
+                scope(payouts), payouts.c.buyer == buyer, payouts.c.status != "rejected"
+            )
+        )
+    return total
+
+
+async def withdrawal(buyer, amount, key):
+    require(cfg.affiliate_percent and amount >= 100)
+    async with session.begin() as db:
+        await buyer_lock(db, buyer)
+        old = (await db.execute(select(payouts).where(row(payouts, key)))).first()
+        if old:
+            require(old.buyer == buyer and old.amount == amount)
+            return
+        require(await balance(db, buyer, True) >= amount, "Comissão insuficiente")
+        await db.execute(
+            put(payouts, id=key, buyer=buyer, amount=amount, status="pending")
+        )
+        await db.execute(log(buyer, "solicitação de saque", key))
+
+
+async def payout_review(actor, key, proof=None):
+    require(actor == cfg.finance)
+    async with session.begin() as db:
+        item = (
+            await db.execute(select(payouts).where(row(payouts, key)).with_for_update())
+        ).first()
+        require(item and item.buyer != actor and item.status == "pending")
+        if proof:
+            await buyer_lock(db, item.buyer)
+            require(
+                0 < len(proof.strip()) <= 120
+                and await balance(db, item.buyer, True) >= 0
+            )
+        status = "reconciled" if proof else "rejected"
+        await db.execute(
+            update(payouts)
+            .where(row(payouts, key))
+            .values(status=status, proof=encrypt(proof) if proof else None)
+        )
+        await db.execute(log(actor, "saque:" + status, key))
 
 
 async def enroll(buyer):
@@ -471,7 +516,7 @@ async def redeem(actor, key):
         return result
 
 
-async def refund(actor, key, reason=None, amount=None, reject=False):
+async def refund(actor, key, reason=None, amount=None, reject=False, request_id=None):
     async with session.begin() as db:
         o = await locked(db, key)
         if reason:
@@ -508,6 +553,9 @@ async def refund(actor, key, reason=None, amount=None, reject=False):
                     )
                 )
             ).one()
+            require(
+                request_id is None or r.id == request_id, "Solicitação desatualizada"
+            )
             await db.execute(
                 update(refunds)
                 .where(row(refunds, r.id))

@@ -28,22 +28,26 @@ from commerce.application import (
     locked,
     log,
     now,
+    payout_review,
     put,
     redeem,
     refund,
     reserve,
     row,
     scope,
+    withdrawal,
 )
 from commerce.core import cfg
 from commerce.domain import Conflict, brl, require
 from commerce.infrastructure import (
     carts,
     coupons,
+    grants,
     inbox,
     ledger,
     orders,
     partners,
+    payouts,
     privacy,
     products,
     refunds,
@@ -104,7 +108,7 @@ async def health():
     async with session.begin() as db:
         if (
             await db.scalar(text("select version_num from alembic_version"))
-            != "021delivery"
+            != "022payouts"
         ):
             raise HTTPException(503)
     async with session.begin() as db:
@@ -279,6 +283,22 @@ async def home(req: Request, busca: str = ""):
             if admin
             else []
         )
+        payout_list = (
+            await db.execute(
+                select(payouts)
+                .where(scope(payouts), True if finance else payouts.c.buyer == actor)
+                .order_by(payouts.c.created.desc())
+                .limit(100)
+            )
+        ).all()
+        plans = (
+            await db.execute(
+                select(grants)
+                .where(scope(grants), grants.c.buyer == actor)
+                .order_by(grants.c.created.desc())
+                .limit(100)
+            )
+        ).all()
         basket = await cart(db, actor)
         credit = await balance(db, actor)
         commission = await balance(db, actor, True)
@@ -315,6 +335,8 @@ async def home(req: Request, busca: str = ""):
         files=cfg.files_enabled,
         catalog=catalog,
         privacy_requests=privacy_requests,
+        plans=plans,
+        payout_list=payout_list,
         basket=basket,
         credit=credit,
         commission=commission,
@@ -361,6 +383,14 @@ async def action(
         res = RedirectResponse("/", 303)
         res.delete_cookie(cookie, secure=True)
         return res
+    if op == "withdraw":
+        require(key and value and accepted)
+        await withdrawal(actor, value, str(key))
+        return RedirectResponse("/#perfil", 303)
+    if op in ("reconcile", "deny"):
+        require(target and accepted and (op == "deny" or body.strip()))
+        await payout_review(actor, i, body if op == "reconcile" else None)
+        return RedirectResponse("/#perfil", 303)
     if op == "enroll":
         await enroll(actor)
         return RedirectResponse("/#perfil", 303)
@@ -413,7 +443,8 @@ async def action(
         await refund(actor, i, body, value)
     elif op in ("approve", "reject"):
         require(accepted)
-        await refund(actor, i, reject=op == "reject")
+        require(key)
+        await refund(actor, i, reject=op == "reject", request_id=str(key))
     elif op == "coupon":
         require(
             actor == cfg.manager

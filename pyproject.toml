@@ -1,6 +1,6 @@
 [project]
 name="commerce"
-version="0.1.0"
+version="0.2.0"
 requires-python=">=3.12,<3.15"
 dependencies=["discord.py>=2.6,<3","sqlalchemy[asyncio]>=2,<3","asyncpg","alembic","fastapi","httpx","uvicorn","pydantic-settings","cryptography","jinja2","python-multipart","email-validator","itsdangerous"]
 [dependency-groups]

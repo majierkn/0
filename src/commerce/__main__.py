@@ -5,6 +5,7 @@ import uvicorn
 
 from commerce import discord_app, workers
 from commerce.core import cfg
+from commerce.providers.alternative import enabled
 from commerce.web import health
 
 
@@ -17,6 +18,12 @@ async def main():
     await health()
     if mode == "doctor":
         print(
+            "Stripe teste:",
+            enabled("stripe"),
+            "PayPal sandbox:",
+            enabled("paypal"),
+            "Envio de estornos:",
+            cfg.refund_enabled,
             "Banco acessível. Bot:",
             bool(cfg.bot_token),
             "OAuth:",

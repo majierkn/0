@@ -734,3 +734,184 @@ async def test_signatures(monkeypatch):
         assert await paypal_signed(client, headers, {})
         headers["paypal-cert-url"] = "https://example.org/"
         assert not await paypal_signed(client, headers, {})
+
+
+async def test_payout(monkeypatch):
+    from commerce.application import balance, payout_review, withdrawal
+    from commerce.infrastructure import payouts, rewards
+
+    monkeypatch.setattr(cfg, "affiliate_percent", 10)
+    key = await paid_product(await product())
+    async with session.begin() as db:
+        await db.execute(
+            put(
+                rewards,
+                purchase=key,
+                buyer=9,
+                amount=199,
+                kind="affiliate",
+                available=now(),
+            )
+        )
+    results = await asyncio.gather(
+        withdrawal(9, 199, uid()), withdrawal(9, 199, uid()), return_exceptions=True
+    )
+    assert sum(isinstance(x, Conflict) for x in results) == 1
+    async with session.begin() as db:
+        i = await db.scalar(select(payouts.c.id).where(scope(payouts)))
+        assert await balance(db, 9, True) == 0
+    with pytest.raises(Conflict):
+        await payout_review(9, i, "fake")
+    await payout_review(3, i)
+    new = uid()
+    await withdrawal(9, 199, new)
+    await withdrawal(9, 199, new)
+    await payout_review(3, new, "comprovante sintético")
+    with pytest.raises(Conflict):
+        await payout_review(3, new, "outro")
+
+
+async def test_oauth_privacy(monkeypatch):
+    from datetime import timedelta
+    from urllib.parse import parse_qs, urlsplit
+
+    from commerce.infrastructure import privacy, sessions
+    from commerce.web import app, cookie, csrf
+
+    for name in ("client_id", "client_secret", "bot_token"):
+        monkeypatch.setattr(cfg, name, "fixture")
+    client = httpx.AsyncClient
+    calls = []
+
+    def discord_mock(req):
+        calls.append(req.url.path)
+        if req.url.path.endswith("token"):
+            return httpx.Response(200, json={"access_token": "fixture"})
+        if req.url.path.endswith("@me"):
+            return httpx.Response(200, json={"id": "8"})
+        return httpx.Response(200, json={"pending": False})
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda: client(transport=httpx.MockTransport(discord_mock)),
+    )
+    async with client(transport=httpx.ASGITransport(app=app), base_url=cfg.origin) as c:
+        login = await c.get("/login")
+        state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
+        params = {"code": "fixture", "iss": "https://evil.invalid", "state": state}
+        assert (await c.get("/callback", params=params)).status_code == 409
+        assert not calls
+        params["iss"] = "https://discord.com"
+        assert (await c.get("/callback", params=params)).status_code == 303
+        sid = c.cookies[cookie]
+        assert sid != state
+        async with client(
+            transport=httpx.ASGITransport(app=app),
+            base_url=cfg.origin,
+            cookies={cookie: state},
+        ) as replay:
+            assert (await replay.get("/callback", params=params)).status_code == 409
+        assert len(calls) == 3
+        p = await product()
+        other = await reserve(9, p, 1, 1990, None, uid())
+        data = await c.get("/me.json")
+        assert data.json()["discord"] == "8" and other.id not in data.text
+        async with session.begin() as db:
+            await db.execute(
+                put(sessions, actor=8, expires=now() + timedelta(minutes=5))
+            )
+        assert (
+            await c.post(
+                "/action",
+                headers={"Origin": cfg.origin},
+                data={"op": "privacy", "body": "exclusão", "csrf_token": csrf(sid)},
+            )
+        ).status_code == 200
+        assert (await c.get("/me.json")).status_code == 401
+        async with session.begin() as db:
+            assert not await db.scalar(select(sessions.c.id).where(scope(sessions)))
+            assert await db.scalar(select(privacy.c.buyer).where(scope(privacy))) == 8
+
+
+async def test_web_basket():
+    from datetime import timedelta
+
+    from commerce.application import cart
+    from commerce.infrastructure import sessions
+    from commerce.web import app, cookie, csrf
+
+    sid = uid()
+    async with session.begin() as db:
+        await db.execute(
+            put(sessions, id=sid, actor=8, expires=now() + timedelta(minutes=5))
+        )
+    p = await product()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url=cfg.origin,
+        cookies={cookie: sid},
+        headers={"Origin": cfg.origin},
+    ) as c:
+        assert (
+            await c.post(
+                "/action", data=dict(op="cart", target=p, csrf_token=csrf(sid))
+            )
+        ).status_code == 303
+        assert "Revisar total" in (await c.get("/")).text
+        async with session.begin() as db:
+            v = (await cart(db, 8)).version
+        assert (
+            await c.post(
+                "/action",
+                data=dict(op="basket", key=v, accepted="true", csrf_token=csrf(sid)),
+            )
+        ).status_code == 303
+        assert "Reservado" in (await c.get("/")).text
+
+
+async def test_credit_reversal():
+    from commerce.application import balance, confirm_refund
+    from commerce.infrastructure import refunds, rewards
+
+    original = await paid_product(await product())
+    p = await create(2, "Curso", 1990)
+    await load(2, p, ["one", "two"])
+    async with session.begin() as db:
+        await db.execute(put(coupons, code="DEZ", percent=10, remaining=1))
+        await db.execute(
+            put(
+                rewards,
+                buyer=8,
+                purchase=original,
+                kind="cashback",
+                amount=500,
+                available=now(),
+            )
+        )
+    o = await reserve(8, p, 2, 1990, "DEZ", uid(), credit=500)
+    assert o.amount == 3082
+    async with session.begin() as db:
+        remote = uid()
+        await db.execute(
+            update(orders)
+            .where(row(orders, o.id))
+            .values(state="pending", remote=remote)
+        )
+        await settle(db, await locked(db, o.id), remote)
+        assert await balance(db, 8) == 0
+    for n in [1, 2]:
+        await refund(8, o.id, "devolver", 1541)
+        await refund(3, o.id)
+        async with session.begin() as db:
+            r = (
+                await db.execute(
+                    select(refunds).where(
+                        scope(refunds), refunds.c.status == "approved"
+                    )
+                )
+            ).one()
+            await confirm_refund(db, await locked(db, o.id), r, uid())
+            assert await balance(db, 8) == 250 * n
+            with pytest.raises(Conflict):
+                await confirm_refund(db, await locked(db, o.id), r, uid())

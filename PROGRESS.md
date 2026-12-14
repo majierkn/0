@@ -1,11 +1,5 @@
-# Ponto de retomada
+# Retomada · 0.2.0
 
-A branch work iniciou vazia. Consulte docs/escopo.md e o histórico local. O núcleo de licenças está exercitado com PostgreSQL, HTTP sintético e Chromium. P0 a P4 continuam abertos.
+Execute bash scripts/check.sh em banco descartável. 24 testes locais passaram, incluindo saldo, pagamento sintético, expiração, navegador, cargos, OAuth, estornos e carteira. As alterações e opções estão em docs/versao-0.2.md. O bot não foi conectado e não houve envio externo de comandos ou pagamentos.
 
-Próximo passo executável em banco descartável após seguir README
-
-```bash
-pytest -q tests/test_sale.py::test_sale tests/test_sale.py::test_last
-```
-
-Revalidar schemas Orders e OAuth com fontes acessíveis e capturas sanitizadas de sandbox antes de liberar integração. Separar tentativas financeiras, devoluções e direitos por unidade em migrações aditivas. Implementar estorno conciliado e testes de concorrência antes de ampliar produtos. Não considerar aprovação interna como devolução. Ver SECURITY.md para riscos.
+Próximo passo com credenciais de teste é executar o roteiro de homologação do guia. Antes de liberar, concluir reconciliação de disputas, tentativas múltiplas, pagamentos inteiramente internos, devoluções por unidade, métricas, políticas de retenção e revisão jurídica. Demais lacunas em docs/escopo.md. A entrega de arquivos é só TXT, planos são avulsos, saques conciliados manualmente e o pedido de exclusão não apaga registros financeiros.

@@ -1,6 +1,6 @@
 # Orla · comércio no Discord
 
-Incremento de desenvolvimento para uma loja de licenças por processo. Apenas testes com dados sintéticos. **Não habilitar vendas reais.** Veja [escopo](docs/escopo.md) e [compatibilidade](docs/compatibilidade.md).
+Versão 0.2.0 para uma loja por instância. Veja o [guia de carrinho, pagamentos, saques, cargos e privacidade](docs/versao-0.2.md). Apenas testes com dados sintéticos. **Não habilitar vendas reais.** Veja [escopo](docs/escopo.md) e [compatibilidade](docs/compatibilidade.md).
 
 ## Executar a partir da raiz do ZIP
 
@@ -56,6 +56,6 @@ Para executar sem Compose contra o banco selecionado por DATABASE_URL use `pytho
 - Recrie os serviços após alterar .env. Confira o servidor alvo antes de executar `docker compose run --rm bot python -m commerce sync`. Isso substitui os comandos dessa aplicação no servidor de teste. Inicie com `docker compose --profile discord up -d --no-build`. Não há sincronização global.
 - Lojista usa /config iniciar, /categoria criar Cursos, /produto criar com nome Acesso ao curso de Python, preço 19,90 e categoria Cursos. Importe duas licenças fictícias distintas pelo painel e execute /loja publicar.
 - Comprador usa /loja abrir e reserva uma unidade no painel. /checkout retoma a área de compras. Confira o total e informe o e-mail de teste. Consulte /pedido consultar com o UUID. Somente após a consulta validada acesse /compras e resgate. Se o contrato divergir, suspenda o teste. Não force a baixa no banco.
-- Teste /reembolso solicitar com motivo e /reembolso aprovar com confirmação pelo financeiro. Confira o histórico e o CSV de recebimentos brutos. A aprovação é interna. O saldo não representa valores líquidos após devoluções.
+- Teste /reembolso solicitar com motivo e /reembolso aprovar com confirmação pelo financeiro. Confira o histórico e o CSV de lançamentos. O envio ao provedor depende de REFUND_ENABLED e vem desligado. O painel soma os pagamentos e as devoluções confirmadas. Taxas externas ficam fora da soma.
 
 Leia [operação](docs/operacao.md) antes de configurar integrações.

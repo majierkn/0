@@ -13,12 +13,18 @@ Cada referência L remete a uma linha do documento original requisitos.md. Linha
 |P1|Webhook e sessão|web|test_web, test_sale|testado localmente|
 |P1|Checkout Orders oficial|providers|sem credenciais e contrato confirmado|bloqueado externamente|
 |P1|Conexão Discord e OAuth|discord_app, web|test_commands local apenas|bloqueado externamente|
-|P1|Carrinho multiproduto, créditos, devolução real e parcial|application|aprovação interna apenas|pendente|
+|P1|Carrinho multiproduto, crédito, reversão parcial|application|test_multicart, test_web_basket, test_credit_reversal|testado localmente|
+|P1|Estorno parcial sintético, resposta perdida e reconciliação|providers/returns.py|test_reconcile_refunds|testado localmente|
+|P1|Envio e confirmação oficiais de estornos|providers/returns.py|faltam contas de teste|bloqueado externamente|
+|P2|TXT e concessões de cargo|discord_app/roles.py, application|test_file, test_roles|testado localmente|
+|P2|Login, exportação e solicitação de exclusão|web|test_oauth_privacy com Discord sintético|testado localmente|
+|P3|Stripe e PayPal sintéticos|providers/alternative.py|test_hosted, test_signatures|testado localmente|
+|P3|Indicação, carência, cashback, saque manual|application|test_multicart, test_payout|testado localmente|
 |P2|Reserva e cancelamento no painel|web|test_browser 390 e 1280|testado localmente|
 |P2|Chamados e resposta|web|sem teste dedicado|implementado|
 |P2|Outras entregas, LGPD, disputas, métricas, permissões completas|SECURITY.md|análise parcial|pendente|
-|P3|Stripe, PayPal, Premium, fidelidade, afiliados, assinaturas, pacotes, pré-venda e idiomas|requisitos.md|sem execução|pendente|
-|P4|Restauração sintética|scripts/restore-test.sh|31 pedidos, 20 alocações e 22686 centavos iguais|testado localmente|
+|P3|Premium, níveis, recorrência, pacotes, pré-venda e idiomas|requisitos.md|sem execução|pendente|
+|P4|Restauração sintética|scripts/restore-test.sh|389 pedidos, 321 alocações e 151867 centavos iguais|testado localmente|
 |P4|Carga em 4 vCPU AMD EPYC 9V74, serialização por produto|scripts/load.py|100 reservas, concorrência 10, 188,9/s, p50 44 ms, p95 90,2 ms, p99 125,4 ms, zero erros|testado localmente|
 |P4|Staging e produção|docs/operacao.md|não liberar|pendente|
 

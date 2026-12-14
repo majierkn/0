@@ -48,3 +48,7 @@ HTTP 200 indica acesso à página. As políticas, changelogs e contratos indispo
 - indisponível https://cheatsheetseries.owasp.org/cheatsheets/Third_Party_Payment_Gateway_Integration_Cheat_Sheet.html
 - indisponível https://www.planalto.gov.br/ccivil_03/_ato2015-2018/2018/lei/l13709.htm
 - indisponível https://wispbyte.com/pt/free-discord-bot-hosting
+
+## Atualização 0.2.0
+
+Inspeção do pacote oficial [mercadopago 3.7.0](https://pypi.org/project/mercadopago/3.7.0/), resources/order.py e exemplos refund_partial e refund_total em 14/12/2026. Confirma POST /v1/orders/{id}/refund, corpo ausente para devolução total e transactions com id e amount para parcial. O pacote foi consultado sem adicioná-lo às dependências. A documentação web respondeu 403 novamente. O esquema de confirmação por GET ainda precisa ser comparado com respostas oficiais. Stripe e PayPal foram exercitados com HTTPX MockTransport. Nenhum ambiente de provedor foi homologado.
